@@ -2,7 +2,10 @@
 // Serves a health endpoint, a Yjs WebSocket endpoint (ws://host:4000/yjs/<roomId>),
 // and a WebRTC signaling endpoint (ws://host:4000/rtc/<roomId>).
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocketServer } from 'ws';
 import * as Y from 'yjs';
@@ -15,6 +18,8 @@ const PORT = Number(process.env.PORT) || 4000;
 const MSG_SYNC = 0;
 const MSG_AWARENESS = 1;
 const ROOM_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+const DATA_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../data');
+fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const docs = new Map(); // roomId -> SharedDoc
 const rtcRooms = new Map(); // roomId -> Map<peerId, { ws, peerId, name, color }>
@@ -40,7 +45,8 @@ class SharedDoc extends Y.Doc {
       this.broadcast(encoding.toUint8Array(enc));
     });
 
-    this.on('update', (update) => {
+    this.on('update', (update, origin) => {
+      if (origin !== 'persistence') scheduleSave(this);
       const enc = encoding.createEncoder();
       encoding.writeVarUint(enc, MSG_SYNC);
       syncProtocol.writeUpdate(enc, update);
@@ -53,10 +59,48 @@ class SharedDoc extends Y.Doc {
   }
 }
 
+const saveTimers = new Map();
+
+function docFilePath(name) {
+  return path.join(DATA_DIR, `${name}.yjs`);
+}
+
+function saveDocNow(doc) {
+  const timer = saveTimers.get(doc.name);
+  if (timer) {
+    clearTimeout(timer);
+    saveTimers.delete(doc.name);
+  }
+  try {
+    fs.writeFileSync(docFilePath(doc.name), Y.encodeStateAsUpdate(doc));
+  } catch (err) {
+    console.error('failed to save room', doc.name, err.message);
+  }
+}
+
+function scheduleSave(doc) {
+  if (saveTimers.has(doc.name)) clearTimeout(saveTimers.get(doc.name));
+  saveTimers.set(
+    doc.name,
+    setTimeout(() => {
+      saveTimers.delete(doc.name);
+      saveDocNow(doc);
+    }, 400)
+  );
+}
+
 function getDoc(name) {
   let doc = docs.get(name);
   if (!doc) {
     doc = new SharedDoc(name);
+    const file = docFilePath(name);
+    if (fs.existsSync(file)) {
+      try {
+        Y.applyUpdate(doc, fs.readFileSync(file), 'persistence');
+      } catch (err) {
+        console.error('failed to load room', name, err.message);
+      }
+    }
     docs.set(name, doc);
   }
   return doc;
@@ -73,7 +117,8 @@ function closeConn(doc, ws) {
   doc.conns.delete(ws);
   awarenessProtocol.removeAwarenessStates(doc.awareness, [...ids], null);
   if (doc.conns.size === 0) {
-    // Last person left: drop the document from memory.
+    // Last person left: persist state to disk before dropping from memory.
+    saveDocNow(doc);
     doc.destroy();
     docs.delete(doc.name);
   }
