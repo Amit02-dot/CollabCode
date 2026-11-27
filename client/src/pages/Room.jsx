@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import Logo from '../components/Logo.jsx';
 import CollabEditor, { LANGUAGES } from '../components/CollabEditor.jsx';
+import VideoCallOverlay from '../components/VideoCallOverlay.jsx';
 import { useCollabRoom, loadIdentity, saveIdentity } from '../hooks/useCollabRoom.js';
+import { useVideoCall } from '../hooks/useVideoCall.js';
 
 const VALID_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -24,6 +26,7 @@ export default function Room() {
 function Workspace({ roomId }) {
   const [identity, setIdentity] = useState(loadIdentity);
   const { room, status, synced, participants } = useCollabRoom(roomId, identity);
+  const call = useVideoCall(roomId, identity);
   const [language, setLanguage] = useState('python');
   const [copied, setCopied] = useState(false);
 
@@ -120,6 +123,22 @@ function Workspace({ roomId }) {
           {online ? 'Connected' : status === 'connecting' ? 'Connecting…' : 'Offline, reconnecting…'}
         </span>
         <div className="ml-auto flex items-center gap-2">
+          {call.inCall ? (
+            <button
+              onClick={call.leaveCall}
+              className="rounded-md bg-rose-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-rose-500"
+            >
+              Leave call ({call.remotePeers.length + 1})
+            </button>
+          ) : (
+            <button
+              onClick={call.joinCall}
+              disabled={call.joining}
+              className="rounded-md bg-indigo-500 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-400 disabled:opacity-60"
+            >
+              {call.joining ? 'Starting call…' : 'Join video'}
+            </button>
+          )}
           <label htmlFor="lang" className="text-sm text-slate-400">Language</label>
           <select
             id="lang"
@@ -135,6 +154,13 @@ function Workspace({ roomId }) {
         </div>
       </header>
 
+      {call.error && (
+        <div className="flex items-center justify-between border-b border-rose-500/30 bg-rose-500/10 px-4 py-2 text-sm text-rose-300">
+          <span>{call.error}</span>
+          <button onClick={call.clearError} className="text-xs underline hover:text-rose-200">Dismiss</button>
+        </div>
+      )}
+
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         <main className="relative min-h-[50vh] flex-1">
           {!synced && (
@@ -143,6 +169,17 @@ function Workspace({ roomId }) {
             </div>
           )}
           <CollabEditor room={room} language={language} />
+          <VideoCallOverlay
+            inCall={call.inCall}
+            localStream={call.localStream}
+            identity={identity}
+            camEnabled={call.camEnabled}
+            micEnabled={call.micEnabled}
+            remotePeers={call.remotePeers}
+            onToggleMic={call.toggleMic}
+            onToggleCam={call.toggleCam}
+            onLeave={call.leaveCall}
+          />
         </main>
 
         <aside className="w-full border-t border-slate-800 p-4 md:w-64 md:border-l md:border-t-0">

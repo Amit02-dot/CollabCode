@@ -9,6 +9,7 @@ export default defineConfig({
     proxy: {
       '/api': 'http://localhost:4000',
       '/yjs': { target: 'ws://localhost:4000', ws: true },
+      '/rtc': { target: 'ws://localhost:4000', ws: true },
     },
   },
 });

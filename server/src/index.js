@@ -1,6 +1,7 @@
 // CollabCode MVP server.
-// Serves a health endpoint and a Yjs WebSocket endpoint (ws://host:4000/yjs/<roomId>)
-// compatible with the y-websocket browser provider. Documents live in memory only.
+// Serves a health endpoint, a Yjs WebSocket endpoint (ws://host:4000/yjs/<roomId>),
+// and a WebRTC signaling endpoint (ws://host:4000/rtc/<roomId>).
+import crypto from 'node:crypto';
 import http from 'node:http';
 import express from 'express';
 import { WebSocketServer } from 'ws';
@@ -16,6 +17,7 @@ const MSG_AWARENESS = 1;
 const ROOM_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 
 const docs = new Map(); // roomId -> SharedDoc
+const rtcRooms = new Map(); // roomId -> Map<peerId, { ws, peerId, name, color }>
 
 class SharedDoc extends Y.Doc {
   constructor(name) {
@@ -127,6 +129,79 @@ function setupConnection(ws, roomId) {
   }
 }
 
+function setupRtcConnection(ws, roomId) {
+  const peerId = crypto.randomUUID();
+  let room = rtcRooms.get(roomId);
+  if (!room) {
+    room = new Map();
+    rtcRooms.set(roomId, room);
+  }
+
+  const sendJson = (targetWs, payload) => {
+    if (targetWs.readyState === targetWs.OPEN) {
+      targetWs.send(JSON.stringify(payload));
+    }
+  };
+
+  const broadcastExcept = (excludeId, payload) => {
+    const raw = JSON.stringify(payload);
+    for (const [id, peer] of room.entries()) {
+      if (id !== excludeId && peer.ws.readyState === peer.ws.OPEN) {
+        peer.ws.send(raw);
+      }
+    }
+  };
+
+  const cleanup = () => {
+    if (!room.has(peerId)) return;
+    room.delete(peerId);
+    broadcastExcept(peerId, { type: 'peer-left', peerId });
+    if (room.size === 0) rtcRooms.delete(roomId);
+  };
+
+  ws.on('message', (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'join') {
+      const existingPeers = [...room.values()].map(({ peerId: id, name, color }) => ({ peerId: id, name, color }));
+      const name = typeof msg.name === 'string' ? msg.name.slice(0, 32) : 'Guest';
+      const color = typeof msg.color === 'string' ? msg.color : '#60a5fa';
+      room.set(peerId, { ws, peerId, name, color });
+      sendJson(ws, { type: 'peers', selfId: peerId, peers: existingPeers });
+      broadcastExcept(peerId, { type: 'peer-joined', peerId, name, color });
+    } else if (msg.type === 'signal' && typeof msg.to === 'string') {
+      const target = room.get(msg.to);
+      if (target) sendJson(target.ws, { type: 'signal', from: peerId, data: msg.data });
+    } else if (msg.type === 'update-meta') {
+      const self = room.get(peerId);
+      if (!self) return;
+      if (typeof msg.name === 'string') self.name = msg.name.slice(0, 32);
+      if (typeof msg.color === 'string') self.color = msg.color;
+      broadcastExcept(peerId, { type: 'peer-updated', peerId, name: self.name, color: self.color });
+    }
+  });
+
+  ws.on('close', cleanup);
+
+  let alive = true;
+  ws.on('pong', () => { alive = true; });
+  const ping = setInterval(() => {
+    if (!alive || ws.readyState !== ws.OPEN) {
+      clearInterval(ping);
+      cleanup();
+      ws.close();
+      return;
+    }
+    alive = false;
+    ws.ping();
+  }, 30000);
+}
+
 const app = express();
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, rooms: docs.size });
@@ -137,13 +212,17 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 })
 
 server.on('upgrade', (req, socket, head) => {
   const { pathname } = new URL(req.url, 'http://localhost');
-  const match = pathname.match(/^\/yjs\/(.+)$/);
-  const roomId = match && decodeURIComponent(match[1]);
+  const match = pathname.match(/^\/(yjs|rtc)\/(.+)$/);
+  const channel = match && match[1];
+  const roomId = match && decodeURIComponent(match[2]);
   if (!roomId || !ROOM_ID.test(roomId)) {
     socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
     return socket.destroy();
   }
-  wss.handleUpgrade(req, socket, head, (ws) => setupConnection(ws, roomId));
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    if (channel === 'rtc') setupRtcConnection(ws, roomId);
+    else setupConnection(ws, roomId);
+  });
 });
 
 server.listen(PORT, () => {
